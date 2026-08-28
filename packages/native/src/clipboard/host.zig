@@ -99,15 +99,28 @@ const ErrorCode = enum(u32) {
 };
 
 extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) std.c.mach_port_t;
-extern "c" fn pthread_tryjoin_np(thread: std.Thread.Handle, result: ?*?*anyopaque) c_int;
-extern "c" fn pthread_peekjoin_np(thread: std.Thread.Handle, result: ?*?*anyopaque) c_int;
+
+const use_pthread_tryjoin = builtin.abi != .android and builtin.abi != .musl;
+const pthread_tryjoin_np = if (use_pthread_tryjoin) struct {
+    extern "c" fn pthread_tryjoin_np(thread: std.Thread.Handle, result: ?*?*anyopaque) c_int;
+}.pthread_tryjoin_np else undefined;
+const pthread_peekjoin_np = if (builtin.os.tag == .freebsd) struct {
+    extern "c" fn pthread_peekjoin_np(thread: std.Thread.Handle, result: ?*?*anyopaque) c_int;
+}.pthread_peekjoin_np else undefined;
 
 fn tryJoinThread(thread: std.Thread) bool {
     return switch (builtin.os.tag) {
-        .linux => switch (pthread_tryjoin_np(thread.getHandle(), null)) {
-            0 => true,
-            @intFromEnum(std.posix.E.BUSY) => false,
-            else => false,
+        .linux => blk: {
+            if (!use_pthread_tryjoin) {
+                // Bionic doesn't have pthread_tryjoin_np; use blocking join as fallback.
+                thread.join();
+                break :blk true;
+            }
+            break :blk switch (pthread_tryjoin_np(thread.getHandle(), null)) {
+                0 => true,
+                @intFromEnum(std.posix.E.BUSY) => false,
+                else => false,
+            };
         },
         .freebsd => switch (pthread_peekjoin_np(thread.getHandle(), null)) {
             0 => {

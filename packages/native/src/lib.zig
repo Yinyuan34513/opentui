@@ -3862,3 +3862,17 @@ export fn bufferDrawChar(
     const object_ptr = acquireBuffer(buffer_handle) orelse return;
     object_ptr.drawChar(char, x, y, ptrToRGBA(fg), ptrToRGBA(bg), attributes);
 }
+
+// Android Bionic provides __errno() but not __errno_location() which musl expects.
+// When building for Android via musl target, export __errno_location shim.
+comptime {
+    if (build_options.android_errno_shim) {
+        const shim = struct {
+            extern "c" fn __errno() *i32;
+            fn errno_location() callconv(.c) *i32 {
+                return __errno();
+            }
+        };
+        @export(&shim.errno_location, .{ .name = "__errno_location", .linkage = .strong });
+    }
+}

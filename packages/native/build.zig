@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+var g_ndk_sysroot: ?[]const u8 = null;
+
 const SupportedZigVersion = struct {
     major: u32,
     minor: u32,
@@ -366,9 +368,14 @@ fn addNativeAudioDependencies(
     switch (target.result.os.tag) {
         .macos => addMacOSSystemLibraries(b, module, macos_sdk_path.?),
         .linux => {
-            module.linkSystemLibrary("dl", .{});
-            module.linkSystemLibrary("pthread", .{});
-            module.linkSystemLibrary("m", .{});
+            if (target.result.abi.isMusl()) {
+                // musl bundles dl/pthread/m, but Android Bionic keeps libm separate
+                module.linkSystemLibrary("m", .{});
+            } else if (target.result.abi != .android) {
+                module.linkSystemLibrary("dl", .{});
+                module.linkSystemLibrary("pthread", .{});
+                module.linkSystemLibrary("m", .{});
+            }
         },
         else => {},
     }
@@ -411,6 +418,12 @@ fn addTranslatedCImports(
         .optimize = optimize,
     });
     miniaudio_translate.addIncludePath(b.path("src"));
+    if (g_ndk_sysroot) |sysroot| {
+        miniaudio_translate.addIncludePath(.{ .cwd_relative = std.fmt.allocPrint(b.allocator, "{s}/usr/include", .{sysroot}) catch @panic("OOM") });
+        miniaudio_translate.addIncludePath(.{ .cwd_relative = std.fmt.allocPrint(b.allocator, "{s}/usr/include/aarch64-linux-android", .{sysroot}) catch @panic("OOM") });
+        miniaudio_translate.defineCMacro("_Nullable", "");
+        miniaudio_translate.defineCMacro("_Nonnull", "");
+    }
     module.addImport("miniaudio", miniaudio_translate.createModule());
 
     const yoga_dep = b.dependency("yoga", .{});
@@ -420,6 +433,12 @@ fn addTranslatedCImports(
         .optimize = optimize,
     });
     yoga_translate.addIncludePath(yoga_dep.path(""));
+    if (g_ndk_sysroot) |sysroot| {
+        yoga_translate.addIncludePath(.{ .cwd_relative = std.fmt.allocPrint(b.allocator, "{s}/usr/include", .{sysroot}) catch @panic("OOM") });
+        yoga_translate.addIncludePath(.{ .cwd_relative = std.fmt.allocPrint(b.allocator, "{s}/usr/include/aarch64-linux-android", .{sysroot}) catch @panic("OOM") });
+        yoga_translate.defineCMacro("_Nullable", "");
+        yoga_translate.defineCMacro("_Nonnull", "");
+    }
     module.addImport("yoga", yoga_translate.createModule());
 }
 
@@ -511,11 +530,15 @@ pub fn build(b: *std.Build) void {
     const bench_optimize = b.option(std.builtin.OptimizeMode, "bench-optimize", "Optimize mode for benchmarks") orelse .ReleaseFast;
     const debug_use_llvm = b.option(bool, "debug-llvm", "Use LLVM backend for debug/test artifacts");
     const target_option = b.option([]const u8, "library-target", "Build shared library for a specific target (e.g., 'x86_64-linux-gnu.2.17').");
+    const ndk_sysroot = b.option([]const u8, "ndk-sysroot", "Android NDK sysroot path for cross-compilation");
+    g_ndk_sysroot = ndk_sysroot;
+    const android_errno_shim = b.option(bool, "android-errno-shim", "Build with Android __errno shim for Bionic compatibility") orelse false;
     const build_all = b.option(bool, "all", "Build for all supported targets") orelse false;
     const gpa_safe_stats = b.option(bool, "gpa-safe-stats", "Enable GPA safety checks for trustworthy allocator stats") orelse false;
     const macos_sdk_path = resolveMacOSSDKPath(b);
     const build_options = b.addOptions();
     build_options.addOption(bool, "gpa_safe_stats", gpa_safe_stats);
+    build_options.addOption(bool, "android_errno_shim", android_errno_shim);
 
     const module_target = b.standardTargetOptions(.{});
     const opentui_module = b.addModule("opentui", .{
@@ -744,6 +767,14 @@ fn buildTarget(
 
     addNativeAudioDependencies(b, module, target, macos_sdk_path);
     addYogaDependencies(b, module);
+
+    // Android Bionic lacks shm_open/shm_unlink; provide shim via memfd_create
+    if (target.result.abi.isMusl()) {
+        module.addCSourceFile(.{
+            .file = b.path("src/android_shim.c"),
+            .flags = &.{"-D_GNU_SOURCE"},
+        });
+    }
 
     const install_dir = b.addInstallArtifact(lib, .{
         .dest_dir = .{
